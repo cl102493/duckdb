@@ -19,7 +19,8 @@
       "private_offset": 268435456,
       "private_bytes": 268435456,
       "role": "read",
-      "threads": 1
+      "threads": 1,
+      "write_GBps": 0
     },
     {
       "host_id": 1,
@@ -30,7 +31,8 @@
       "private_offset": 536870912,
       "private_bytes": 268435456,
       "role": "spill",
-      "threads": 1
+      "threads": 1,
+      "write_GBps": 0
     },
     {
       "host_id": 2,
@@ -42,7 +44,10 @@
       "private_offset": 805306368,
       "private_bytes": 268435456,
       "role": "idle",
-      "threads": 1
+      "threads": 1,
+      "write_GBps": 0
     }
-  ]
+  ],
+  "content_seed": 1,
+  "sample_seed": 1
 }

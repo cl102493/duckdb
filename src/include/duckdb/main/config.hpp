@@ -67,6 +67,7 @@ class EncryptionUtil;
 class HTTPTransportManager;
 class HTTPUtil;
 class DatabaseFilePathManager;
+class DatabaseReadSource;
 class ExtensionCallbackManager;
 class TypeManager;
 
@@ -225,6 +226,8 @@ public:
 	shared_ptr<DatabaseCacheEntry> db_cache_entry;
 	//! Reference to the database file path manager
 	shared_ptr<DatabaseFilePathManager> path_manager;
+	//! Optional byte source for explicitly matched read-only database files.
+	shared_ptr<DatabaseReadSource> database_read_source;
 	//! Database configuration variables as controlled by SET
 	GlobalUserSettings user_settings;
 	//! The grammar extensions sessions parse with when active_grammar_extensions is not set: an

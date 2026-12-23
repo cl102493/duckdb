@@ -1,5 +1,7 @@
 #include "duckdb/storage/database_handle.hpp"
 #include "duckdb/storage/single_file_block_manager.hpp"
+#include "duckdb/common/path.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/context.hpp"
 
 #include <cstring>
@@ -21,6 +23,35 @@ static FileSystem &GetDatabaseFileSystem(Context &context, AttachedDatabase &db)
 
 unique_ptr<DatabaseHandle> DatabaseHandle::Open(Context &context, AttachedDatabase &db, const string &path,
                                                 const StorageManagerOptions &options, DatabaseOpenMode open_mode) {
+	auto read_source = DBConfig::Get(db).database_read_source;
+	if (read_source && read_source->Matches(path)) {
+		if (!options.read_only || open_mode != DatabaseOpenMode::OPEN_EXISTING_FILE) {
+			throw InvalidInputException("Database read source requires an existing database opened read-only: \"%s\"",
+			                            path);
+		}
+		if (options.io_mode == FileIOMode::MMAP) {
+			throw InvalidInputException("Database read source does not support MMAP mode: \"%s\"", path);
+		}
+		if (options.encryption_options.encryption_enabled) {
+			throw InvalidInputException("Database read source does not support encrypted databases: \"%s\"", path);
+		}
+		auto result = OpenFile(context, db, path, options, open_mode);
+		auto &fs = GetDatabaseFileSystem(context, db);
+		auto wal_handle = fs.OpenFile(Path::AddSuffixToPath(path, ".wal"),
+		                              FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+		if (wal_handle && wal_handle->GetFileSize() != 0) {
+			throw InvalidInputException("Database read source requires a checkpointed database without a nonempty WAL: "
+			                            "\"%s\"",
+			                            path);
+		}
+		auto file_size = fs.GetFileSize(result->GetFileHandle());
+		if (file_size < 0) {
+			throw IOException("Database read source requires a known file size: \"%s\"", path);
+		}
+		read_source->Validate(path, NumericCast<idx_t>(file_size));
+		result->read_source = std::move(read_source);
+		return result;
+	}
 	if (options.io_mode == FileIOMode::MMAP) {
 		// mmap reads are zero-copy from the mapping, so the prefetched header is not needed here.
 		return OpenMemoryMap(context, db, path, options, open_mode);
@@ -120,6 +151,9 @@ void DatabaseHandle::CheckMagicBytes(Context &context) {
 void DatabaseHandle::Read(Context &context, FileBuffer &block, uint64_t location) const {
 	if (mmap_handle) {
 		block.Read(context, *mmap_handle, location);
+		return;
+	}
+	if (read_source && read_source->Read(block, location) == DatabaseReadResult::Hit) {
 		return;
 	}
 	// Serve fully-covered reads from the prefetched header (only the first few header reads qualify).

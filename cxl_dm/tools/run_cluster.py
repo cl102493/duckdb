@@ -4,6 +4,7 @@
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -31,7 +32,13 @@ class Worker:
             "--layout-id", str(config.get("layout_id", 1)),
             "--copy", config.get("copy", "nt"),
             "--block-bytes", str(config.get("block_bytes", 262144)),
+            "--content-seed", str(config.get("content_seed", 1)),
         ]
+        for name, flag in (("database", "--database"), ("sql_file", "--sql-file"), ("memory_limit", "--memory-limit")):
+            if name in node:
+                command += [flag, str(node[name])]
+        if "native_read" in node:
+            command += ["--native-read", str(int(node["native_read"]))]
         if node["host_id"] == config["publisher"]:
             command.append("--publisher")
         if node.get("lock_dir"):
@@ -78,13 +85,15 @@ class Worker:
                 self.command("QUIT", 3)
             except (OSError, RuntimeError, TimeoutError, ValueError):
                 pass
-        if self.process.poll() is None:
-            self.process.terminate()
         try:
-            self.process.wait(timeout=5)
+            self.process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
         self.process.stdin.close()
         self.process.stdout.close()
 
@@ -103,6 +112,8 @@ def validate(config):
     check_ssh_options(config.get("ssh_options", []))
     integer(config["run_id"], "run_id", 1)
     integer(config.get("layout_id", 1), "layout_id", 1)
+    integer(config.get("content_seed", 1), "content_seed")
+    integer(config.get("sample_seed", 1), "sample_seed")
     window = integer(config["window_length"], "window_length", 1)
     shared = integer(config["shared_bytes"], "shared_bytes", 1)
     if shared > window:
@@ -134,8 +145,18 @@ def validate(config):
         ranges.append((start, start + length))
         host = node.get("ssh") or "local"
         hosts.append(host)
-        if node.get("role", "spill") not in ("read", "spill", "idle"):
-            raise ValueError("role must be read, spill, or idle")
+        if node.get("role", "spill") not in ("read", "spill", "idle", "sql"):
+            raise ValueError("role must be read, spill, idle, or sql")
+        budget = node.get("write_GBps", config.get("write_GBps", 0))
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget < 0:
+            raise ValueError("write_GBps must be finite and nonnegative")
+        if node.get("role", "spill") != "spill" and budget != 0:
+            raise ValueError("only spill workers may have a nonzero write_GBps")
+        integer(node.get("sample_seed", config.get("sample_seed", 1)), "sample_seed")
+        if node.get("role") == "sql" and (not node.get("database") or not node.get("sql_file")):
+            raise ValueError("sql workers require database and sql_file")
+        if "native_read" in node and not isinstance(node["native_read"], bool):
+            raise ValueError("native_read must be boolean")
         if integer(node.get("threads", 1), "threads", 1) > 256:
             raise ValueError("threads must be <=256")
     ranges.sort()
@@ -179,12 +200,14 @@ def parallel(workers, function):
 def run(config, allow_write, timeout):
     workers = []
     setup_start = time.monotonic()
+    controller_start_utc_ns = time.time_ns()
+    phase_records = {}
     try:
         for node in config["nodes"]:
             workers.append(Worker(node, config, allow_write))
         ready = parallel(workers, lambda worker: worker.read(timeout))
         publisher = next(w for w in workers if w.node["host_id"] == config["publisher"])
-        seed = config["run_id"]
+        seed = config.get("content_seed", 1)
         shared_first = seed ^ 0x13579BDF2468ACE0
         shared_second = seed ^ 0xFEDCBA9876543210
         private_seeds = {w.node["host_id"]: (seed ^ ((w.node["host_id"] + 1) << 32) ^ 0x5555AAAA) & (2**64 - 1)
@@ -214,18 +237,40 @@ def run(config, allow_write, timeout):
         block_bytes = config.get("block_bytes", 262144)
         working_set = config.get("working_set_bytes", 32 * 1024 * 1024)
 
-        def benchmark(worker):
-            node = worker.node
-            command = (f"BENCH {node.get('role', 'spill')} {duration:.6f} {block_bytes} "
-                       f"{node.get('threads', 1)} {working_set} {int(config.get('readback', True))}")
-            start = time.monotonic()
-            result = worker.command(command, duration + timeout)
-            result["controller_dispatch_monotonic"] = start
-            return result
+        def stage(name, command_factory, stage_timeout):
+            def dispatch(worker):
+                sent_mono = time.monotonic_ns()
+                sent_utc = time.time_ns()
+                response = worker.command(command_factory(worker), stage_timeout)
+                received_mono = time.monotonic_ns()
+                received_utc = time.time_ns()
+                record = {
+                    "host_id": worker.node["host_id"],
+                    "controller_dispatch_monotonic_ns": sent_mono,
+                    "controller_dispatch_utc_ns": sent_utc,
+                    "controller_ack_monotonic_ns": received_mono,
+                    "controller_ack_utc_ns": received_utc,
+                }
+                return response, record
 
-        results = parallel(workers, benchmark)
-        final_checks = parallel(workers, lambda w: w.command("CHECK", timeout))
-        dispatch = [entry["controller_dispatch_monotonic"] for entry in results]
+            replies = parallel(workers, dispatch)
+            phase_records[name] = [record for _, record in replies]
+            return [response for response, _ in replies]
+
+        def warmup_command(worker):
+            node = worker.node
+            return (f"WARMUP {node.get('role', 'spill')} {duration:.9f} {block_bytes} "
+                    f"{node.get('threads', 1)} {working_set} {int(config.get('readback', True))} "
+                    f"{node.get('write_GBps', config.get('write_GBps', 0)):.12g} "
+                    f"{node.get('sample_seed', config.get('sample_seed', 1))}")
+
+        warmup = stage("warmup", warmup_command, timeout)
+        starts = stage("go", lambda _: "GO", timeout)
+        finishes = stage("finish", lambda _: "FINISH", duration + timeout)
+        results = stage("verify", lambda _: "VERIFY", timeout)
+        final_checks = stage("snapshot_check", lambda _: "CHECK", timeout)
+        dispatch = [entry["controller_dispatch_monotonic_ns"] for entry in phase_records["go"]]
+
         return {
             "ok": True,
             "kind": "cxl_foundation_cluster",
@@ -233,12 +278,23 @@ def run(config, allow_write, timeout):
             "config": config,
             "qualification": "passed_enabled_regions",
             "setup_seconds": setup_seconds,
-            "controller_dispatch_spread_seconds": max(dispatch) - min(dispatch),
+            "content_seed": seed,
+            "protocol_version": 2,
+            "controller_start_utc_ns": controller_start_utc_ns,
+            "controller_end_utc_ns": time.time_ns(),
+            "controller_dispatch_spread_seconds": (max(dispatch) - min(dispatch)) / 1e9,
+            "controller_stages": phase_records,
+            "warmup_responses": warmup,
+            "go_responses": starts,
+            "finish_responses": finishes,
+            "timing_scope": "host monotonic clocks are local; controller dispatch/ack brackets are not simultaneous starts",
             "snapshot": snapshot,
             "workers": ready,
             "results": results,
             "final_snapshot_checks": final_checks,
-            "scope": "foundation microbenchmark, not DuckDB query performance or device bus counters",
+            "scope": ("staged SQL reader with synthetic neighbors; software bytes are not device bus counters"
+                      if any(n.get("role") == "sql" for n in config["nodes"])
+                      else "foundation microbenchmark, not DuckDB query performance or device bus counters"),
         }
     finally:
         for worker in workers:
@@ -256,6 +312,8 @@ def main():
     try:
         config = json.loads(args.config.read_text())
         config.setdefault("run_id", time.time_ns())
+        config.setdefault("content_seed", 1)
+        config.setdefault("sample_seed", 1)
         validate(config)
         if not args.allow_write:
             raise ValueError("qualification overwrites enabled regions; supply --allow-write after stopping old access")

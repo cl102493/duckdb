@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/storage/block_manager.hpp"
+#include "duckdb/storage/database_read_source.hpp"
 #include "duckdb/storage/storage_options.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/memory_mapped_file.hpp"
@@ -56,8 +57,10 @@ private:
 	unique_ptr<FileHandle> handle;
 	//! Memory-mapped view of the file in MAP mode. Mutually exclusive with `handle`.
 	unique_ptr<MemoryMappedFile> mmap_handle;
-	//! Bytes prefetched from offset 0; reads fully covered by it are served from memory, the rest go to `handle`.
+	//! Header prefix used after the read source declines a read, before falling back to `handle`.
 	shared_ptr<const string> prefetched_header;
+	//! Validated byte source for this read-only file; uncovered reads use the original file.
+	shared_ptr<DatabaseReadSource> read_source;
 };
 
 } // namespace duckdb

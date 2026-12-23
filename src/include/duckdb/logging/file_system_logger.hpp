@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "duckdb/logging/logger.hpp"
+
 namespace duckdb {
 
 #define DUCKDB_LOG_FILE_SYSTEM_BYTES(HANDLE, OP, BYTES, POS)                                                           \

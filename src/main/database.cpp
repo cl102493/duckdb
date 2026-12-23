@@ -623,6 +623,7 @@ void DatabaseInstance::Configure(DBConfig &new_config, const char *database_path
 	config.block_allocator->SetBufferPool(config.buffer_pool);
 	config.db_cache_entry = std::move(new_config.db_cache_entry);
 	config.path_manager = std::move(new_config.path_manager);
+	config.database_read_source = std::move(new_config.database_read_source);
 }
 
 DBConfig &DBConfig::GetConfig(ClientContext &context) {

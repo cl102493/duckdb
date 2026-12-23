@@ -1,4 +1,7 @@
 #include "bootstrap.hpp"
+#ifdef CXL_DM_SQL_WORKER
+#include "sql_benchmark.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -9,6 +12,8 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -105,6 +110,15 @@ struct Options {
 	std::string role = "spill";
 	bool readback = true;
 	bool allow_write = false;
+	double write_gbps = 0;
+	uint64_t content_seed = 1;
+	uint64_t sample_seed = 1;
+#ifdef CXL_DM_SQL_WORKER
+	std::string database;
+	std::string sql_file;
+	std::string memory_limit = "128MB";
+	bool native_read = false;
+#endif
 };
 
 Options Parse(const std::vector<std::string> &arguments) {
@@ -124,11 +138,37 @@ Options Parse(const std::vector<std::string> &arguments) {
 			values[name] = arguments[++i];
 		}
 	}
-	const std::vector<std::string> allowed {
-	    "--backend",           "--device",  "--offset",   "--length",    "--shared-bytes", "--private-offset",
-	    "--private-bytes",     "--host-id", "--run-id",   "--layout-id", "--copy",         "--block-bytes",
-	    "--working-set-bytes", "--threads", "--duration", "--role",      "--readback",     "--allow-write",
-	    "--publisher",         "--lock-dir"};
+	const std::vector<std::string> allowed {"--backend",
+	                                        "--device",
+	                                        "--offset",
+	                                        "--length",
+	                                        "--shared-bytes",
+	                                        "--private-offset",
+	                                        "--private-bytes",
+	                                        "--host-id",
+	                                        "--run-id",
+	                                        "--layout-id",
+	                                        "--copy",
+	                                        "--block-bytes",
+	                                        "--working-set-bytes",
+	                                        "--threads",
+	                                        "--duration",
+	                                        "--role",
+	                                        "--readback",
+	                                        "--allow-write",
+	                                        "--publisher",
+	                                        "--lock-dir",
+	                                        "--write-GBps",
+	                                        "--content-seed",
+	                                        "--sample-seed"
+#ifdef CXL_DM_SQL_WORKER
+	                                        ,
+	                                        "--database",
+	                                        "--sql-file",
+	                                        "--memory-limit",
+	                                        "--native-read"
+#endif
+	};
 	for (const auto &entry : values) {
 		if (std::find(allowed.begin(), allowed.end(), entry.first) == allowed.end()) {
 			throw std::invalid_argument("unknown option: " + entry.first);
@@ -175,6 +215,22 @@ Options Parse(const std::vector<std::string> &arguments) {
 		throw std::invalid_argument("readback must be 0 or 1");
 	}
 	options.readback = readback == "1";
+	options.write_gbps = std::stod(get("--write-GBps", "0"));
+	options.content_seed = Number(get("--content-seed", "1"));
+	options.sample_seed = Number(get("--sample-seed", "1"));
+#ifdef CXL_DM_SQL_WORKER
+	options.database = get("--database", "");
+	options.sql_file = get("--sql-file", "");
+	options.memory_limit = get("--memory-limit", "128MB");
+	const auto native_read = get("--native-read", "0");
+	if (native_read != "0" && native_read != "1") {
+		throw std::invalid_argument("native-read must be 0 or 1");
+	}
+	options.native_read = native_read == "1";
+#endif
+	if (!std::isfinite(options.write_gbps) || options.write_gbps < 0) {
+		throw std::invalid_argument("write budget must be finite and nonnegative");
+	}
 	if (!std::isfinite(options.duration) || options.duration <= 0 || options.duration > 3600 || options.threads == 0 ||
 	    options.threads > 256 || (options.role != "read" && options.role != "spill" && options.role != "idle")) {
 		throw std::invalid_argument("invalid duration, thread count or role");
@@ -216,8 +272,9 @@ std::string Info(const Options &options, const Session &session) {
 	out << "\"backend\":" << Quote(options.backend) << ",\"device\":" << Quote(options.config.window.device_path)
 	    << ",\"copy\":" << Quote(options.config.copy_mode == CopyMode::NonTemporal ? "nt" : "wb")
 	    << ",\"host_id\":" << options.config.host_id << ",\"run_id\":" << options.config.run_id.lo
-	    << ",\"layout_id\":" << options.config.layout_id << ",\"active_offset\":" << info.active_offset
-	    << ",\"active_length\":" << info.active_length << ",\"device_capacity\":" << info.geometry.capacity_bytes
+	    << ",\"content_seed\":" << options.content_seed << ",\"layout_id\":" << options.config.layout_id
+	    << ",\"active_offset\":" << info.active_offset << ",\"active_length\":" << info.active_length
+	    << ",\"device_capacity\":" << info.geometry.capacity_bytes
 	    << ",\"mapping_alignment\":" << info.geometry.mapping_alignment
 	    << ",\"shared_bytes\":" << options.config.shared_range.length
 	    << ",\"private_offset\":" << options.config.private_range.offset
@@ -252,16 +309,48 @@ void VerifyPayload(const std::vector<uint8_t> &buffer, const std::vector<uint8_t
 	}
 }
 
+struct Stamp {
+	uint64_t utc_ns = 0;
+	uint64_t monotonic_ns = 0;
+};
+
+Stamp NowStamp() {
+	return {static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                  std::chrono::system_clock::now().time_since_epoch())
+	                                  .count()),
+	        static_cast<uint64_t>(
+	            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count())};
+}
+
+std::string StampJson(const Stamp &stamp) {
+	return "{\"host_utc_ns\":" + std::to_string(stamp.utc_ns) +
+	       ",\"host_monotonic_ns\":" + std::to_string(stamp.monotonic_ns) + "}";
+}
+
+uint64_t NextSample(uint64_t &state) {
+	state += UINT64_C(0x9e3779b97f4a7c15);
+	auto value = state;
+	value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+	value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+	return value ^ (value >> 31);
+}
+
 struct ThreadStats {
 	idx_t operations = 0;
 	idx_t read_bytes = 0;
 	idx_t write_bytes = 0;
 	idx_t checked_blocks = 0;
+	idx_t final_checked_blocks = 0;
 	uint64_t checksum_sink = 0;
+	uint64_t pacing_wait_ns = 0;
+	uint64_t pacing_max_wait_ns = 0;
+	uint64_t pacing_wait_count = 0;
+	uint64_t sample_count = 0;
 	double seconds = 0;
 	double warmup_seconds = 0;
 	std::vector<uint64_t> latency_ns;
-	bool samples_truncated = false;
+	std::vector<uint64_t> latency_histogram = std::vector<uint64_t>(64, 0);
+	std::vector<uint64_t> write_windows;
 	std::string error;
 };
 
@@ -272,179 +361,422 @@ uint64_t Percentile(const std::vector<uint64_t> &sorted, double quantile) {
 	return sorted[static_cast<idx_t>(std::ceil(quantile * sorted.size())) - 1];
 }
 
-std::string Benchmark(Session &session, PrivateBlockStore &store, const Options &options, idx_t snapshot_length,
-                      const std::string &role, double seconds, idx_t block_bytes, idx_t threads, idx_t working_set,
-                      bool readback) {
-	if ((role != "read" && role != "spill" && role != "idle") || !std::isfinite(seconds) || seconds <= 0 ||
-	    seconds > 3600 || threads == 0 || threads > 256 || block_bytes != options.block_bytes) {
-		throw std::invalid_argument("invalid benchmark role/duration/threads/block size");
+class BenchmarkRun {
+public:
+	BenchmarkRun(Session &session, PrivateBlockStore &store, const Options &options, idx_t snapshot_length,
+	             std::string role, double seconds, idx_t block_bytes, idx_t threads, idx_t working_set, bool readback,
+	             double write_gbps, uint64_t sample_seed)
+	    : session_(session), store_(store), options_(options), snapshot_length_(snapshot_length),
+	      role_(std::move(role)), seconds_(seconds), block_bytes_(block_bytes), threads_(threads),
+	      working_set_(working_set), readback_(readback), write_gbps_(write_gbps), sample_seed_(sample_seed),
+	      reader_(Take(session.OpenSnapshotReader("benchmark"))), states_(ValidateThreads(threads)) {
+		if ((role_ != "read" && role_ != "spill" && role_ != "idle") || !std::isfinite(seconds_) || seconds_ <= 0 ||
+		    seconds_ > 3600 || threads_ == 0 || threads_ > 256 || block_bytes_ != options_.block_bytes ||
+		    !std::isfinite(write_gbps_) || write_gbps_ < 0 || (role_ != "spill" && write_gbps_ != 0)) {
+			throw std::invalid_argument("invalid benchmark role/duration/threads/block size/write budget");
+		}
+		if (role_ == "read" && block_bytes_ > snapshot_length_) {
+			throw std::invalid_argument("read block exceeds snapshot");
+		}
+		slots_per_thread_ = working_set_ / block_bytes_ / threads_;
+		if (role_ == "spill" &&
+		    (slots_per_thread_ == 0 || slots_per_thread_ * threads_ > store_.GetStats().capacity_blocks)) {
+			throw std::invalid_argument("working set must provide >=1 slot/thread and fit private capacity");
+		}
+		burst_bytes_ = role_ == "spill" ? block_bytes_ * threads_ : 0;
 	}
-	if (role == "read" && block_bytes > snapshot_length) {
-		throw std::invalid_argument("read block exceeds snapshot");
+
+	~BenchmarkRun() {
+		cancelled_.store(true, std::memory_order_relaxed);
+		Join();
 	}
-	const auto slots_per_thread = working_set / block_bytes / threads;
-	if (role == "spill" && (slots_per_thread == 0 || slots_per_thread * threads > store.GetStats().capacity_blocks)) {
-		throw std::invalid_argument("working set must provide >=1 slot/thread and fit private capacity");
+
+	std::string Warmup() {
+		Require(Stage::Created);
+		stage_times_["warmup_begin"] = NowStamp();
+		total_start_ = Clock::now();
+		try {
+			for (idx_t tid = 0; tid < threads_; tid++) {
+				tasks_.emplace_back([this, tid] { ThreadMain(tid); });
+			}
+		} catch (...) {
+			cancelled_.store(true, std::memory_order_relaxed);
+			Join();
+			throw;
+		}
+		while (ready_.load(std::memory_order_acquire) != threads_ && !Stopped()) {
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+		CheckRunning();
+		stage_ = Stage::Warmed;
+		stage_times_["warmup_done"] = NowStamp();
+		return Ack("warmup", stage_times_["warmup_done"]);
 	}
-	auto reader = Take(session.OpenSnapshotReader("benchmark"));
-	std::vector<ThreadStats> stats(threads);
-	std::vector<std::thread> tasks;
-	tasks.reserve(threads);
-	std::atomic<bool> failed {false};
-	std::atomic<idx_t> ready {0};
-	std::atomic<bool> go {false};
-	Clock::time_point measurement_start;
-	const auto total_start = Clock::now();
-	try {
-		for (idx_t tid = 0; tid < threads; tid++) {
-			tasks.emplace_back([&, tid] {
-				auto &local = stats[tid];
-				try {
-					const auto warmup_start = Clock::now();
-					local.latency_ns.reserve(65536);
-					const auto payload = static_cast<uint8_t>(options.config.host_id + tid + 17);
-					std::vector<uint8_t> input(block_bytes, payload);
-					std::vector<uint8_t> output(block_bytes);
-					std::vector<OwnedBlock> ring;
-					std::vector<uint64_t> sequences;
-					uint64_t sequence = 0;
-					if (role == "spill") {
-						ring.reserve(slots_per_thread);
-						sequences.reserve(slots_per_thread);
-						for (idx_t i = 0; i < slots_per_thread; i++) {
-							Header(input, ++sequence);
-							ring.push_back(Take(store.TryPut(ConstBytes::FromVector(input))));
-							sequences.push_back(sequence);
-						}
-					}
-					local.warmup_seconds = std::chrono::duration<double>(Clock::now() - warmup_start).count();
-					ready.fetch_add(1, std::memory_order_release);
-					while (!go.load(std::memory_order_acquire) && !failed.load(std::memory_order_relaxed)) {
-						std::this_thread::sleep_for(std::chrono::microseconds(50));
-					}
-					if (failed.load(std::memory_order_relaxed)) {
+
+	std::string Go() {
+		Require(Stage::Warmed);
+		CheckRunning();
+		measurement_start_ = Clock::now();
+		deadline_ =
+		    measurement_start_ + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds_));
+		pacer_updated_ = measurement_start_;
+		pacer_tokens_ = static_cast<double>(block_bytes_);
+		stage_times_["timed_begin"] = NowStamp();
+		stage_ = Stage::Running;
+		go_.store(true, std::memory_order_release);
+		return Ack("go", stage_times_["timed_begin"]);
+	}
+
+	std::string Finish() {
+		Require(Stage::Running);
+		Join();
+		CheckRunning();
+		stage_ = Stage::Finished;
+		stage_times_["finish_ack"] = NowStamp();
+		return Ack("finish", stage_times_["finish_ack"]);
+	}
+
+	std::string Verify() {
+		Require(Stage::Finished);
+		CheckRunning();
+		stage_times_["verify_begin"] = NowStamp();
+		for (auto &state : states_) {
+			for (idx_t i = 0; i < state.ring.size(); i++) {
+				CheckRunning();
+				Check(state.ring[i].ReadInto(MutableBytes::FromVector(state.output)));
+				Header(state.input, state.sequences[i]);
+				VerifyPayload(state.output, state.input);
+				state.stats.final_checked_blocks++;
+			}
+		}
+		stage_times_["verify_done"] = NowStamp();
+		stage_ = Stage::Verified;
+		const auto result = ResultJson();
+		for (auto &state : states_) {
+			state.ring.clear();
+		}
+		return result;
+	}
+
+private:
+	enum class Stage { Created, Warmed, Running, Finished, Verified };
+	struct ThreadState {
+		ThreadStats stats;
+		std::vector<uint8_t> input;
+		std::vector<uint8_t> output;
+		std::vector<OwnedBlock> ring;
+		std::vector<uint64_t> sequences;
+		uint64_t sequence = 0;
+		Stamp timed_end;
+	};
+
+	static idx_t ValidateThreads(idx_t threads) {
+		if (threads == 0 || threads > 256) {
+			throw std::invalid_argument("thread count must be in [1, 256]");
+		}
+		return threads;
+	}
+
+	bool Stopped() const {
+		return cancelled_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_relaxed) ||
+		       session_.Phase() != SessionPhase::Running;
+	}
+
+	void Join() {
+		for (auto &task : tasks_) {
+			if (task.joinable()) {
+				task.join();
+			}
+		}
+	}
+
+	void CheckRunning() {
+		if (Stopped()) {
+			cancelled_.store(true, std::memory_order_relaxed);
+			Join();
+			for (const auto &state : states_) {
+				if (!state.stats.error.empty()) {
+					throw std::runtime_error(state.stats.error);
+				}
+			}
+			throw std::runtime_error("benchmark cancelled or session is no longer running");
+		}
+	}
+
+	void Require(Stage expected) const {
+		if (stage_ != expected) {
+			throw std::invalid_argument("benchmark command out of order");
+		}
+	}
+
+	std::string Ack(const std::string &stage, const Stamp &stamp) const {
+		return "{\"ok\":true,\"stage\":" + Quote(stage) + ",\"host_utc_ns\":" + std::to_string(stamp.utc_ns) +
+		       ",\"host_monotonic_ns\":" + std::to_string(stamp.monotonic_ns) + "}";
+	}
+
+	bool WaitForBudget(ThreadStats &stats) {
+		if (write_gbps_ == 0) {
+			return !Stopped() && Clock::now() < deadline_;
+		}
+		const auto begin = Clock::now();
+		bool waited = false;
+		auto record_wait = [&] {
+			if (waited) {
+				const auto ns = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+				stats.pacing_wait_ns += ns;
+				stats.pacing_max_wait_ns = std::max(stats.pacing_max_wait_ns, ns);
+				stats.pacing_wait_count++;
+			}
+		};
+		while (!Stopped()) {
+			Clock::time_point wake;
+			{
+				std::lock_guard<std::mutex> guard(pacer_mutex_);
+				const auto now = Clock::now();
+				if (now >= deadline_) {
+					record_wait();
+					return false;
+				}
+				pacer_tokens_ = std::min<double>(
+				    burst_bytes_,
+				    pacer_tokens_ + std::chrono::duration<double>(now - pacer_updated_).count() * write_gbps_ * 1e9);
+				pacer_updated_ = now;
+				if (pacer_tokens_ >= block_bytes_) {
+					pacer_tokens_ -= block_bytes_;
+					record_wait();
+					return true;
+				}
+				const auto remaining = (block_bytes_ - pacer_tokens_) / (write_gbps_ * 1e9);
+				const auto pause = std::chrono::duration_cast<Clock::duration>(
+				    std::chrono::duration<double>(std::min(remaining, 0.001)));
+				wake = std::min(deadline_, now + std::max(pause, std::chrono::duration_cast<Clock::duration>(
+				                                                     std::chrono::nanoseconds(1))));
+			}
+			waited = true;
+			std::this_thread::sleep_until(wake);
+		}
+		record_wait();
+		return false;
+	}
+
+	void ThreadMain(idx_t tid) {
+		auto &state = states_[tid];
+		auto &local = state.stats;
+		try {
+			const auto warmup_start = Clock::now();
+			local.latency_ns.reserve(65536);
+			local.write_windows.resize(static_cast<idx_t>(std::ceil(seconds_ * 10)) + 1, 0);
+			state.input.resize(block_bytes_,
+			                   static_cast<uint8_t>(options_.content_seed + options_.config.host_id + tid + 17));
+			state.output.resize(block_bytes_);
+			if (role_ == "spill") {
+				state.ring.reserve(slots_per_thread_);
+				state.sequences.reserve(slots_per_thread_);
+				for (idx_t i = 0; i < slots_per_thread_; i++) {
+					if (Stopped()) {
 						return;
 					}
-					const auto start = measurement_start;
-					const auto deadline = start + std::chrono::duration<double>(seconds);
-					if (role == "idle") {
-						while (Clock::now() < deadline && !failed.load(std::memory_order_relaxed)) {
-							if (session.Phase() != SessionPhase::Running) {
-								throw std::runtime_error("session is no longer running");
-							}
-							std::this_thread::sleep_until(
-							    std::min(deadline, Clock::now() + std::chrono::duration<double>(0.1)));
-						}
-					}
-					while (role != "idle" && !failed.load(std::memory_order_relaxed) && Clock::now() < deadline) {
-						const auto before = Clock::now();
-						if (role == "spill") {
-							const auto index = local.operations % slots_per_thread;
-							if (readback) {
-								Check(ring[index].ReadInto(MutableBytes::FromVector(output)));
-								Header(input, sequences[index]);
-								VerifyPayload(output, input);
-								local.read_bytes += block_bytes;
-								local.checked_blocks++;
-							}
-							ring[index].Reset();
-							Header(input, ++sequence);
-							ring[index] = Take(store.TryPut(ConstBytes::FromVector(input)));
-							sequences[index] = sequence;
-							local.write_bytes += block_bytes;
-						} else {
-							const auto blocks = snapshot_length / block_bytes;
-							const auto index = (local.operations * threads + tid) % blocks;
-							if (Take(reader.ReadInto(index * block_bytes, MutableBytes::FromVector(output))) !=
-							    ReadOutcome::Hit) {
-								throw std::runtime_error("benchmark snapshot contains uncovered range");
-							}
-							local.checksum_sink += output.front() + output.back();
-							local.read_bytes += block_bytes;
-						}
-						if (local.operations % 64 == 0) {
-							if (local.latency_ns.size() < 65536) {
-								local.latency_ns.push_back(
-								    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - before)
-								        .count());
-							} else {
-								local.samples_truncated = true;
-							}
-						}
-						local.operations++;
-					}
-					local.seconds = std::chrono::duration<double>(Clock::now() - start).count();
-					for (idx_t i = 0; i < ring.size(); i++) {
-						Check(ring[i].ReadInto(MutableBytes::FromVector(output)));
-						Header(input, sequences[i]);
-						VerifyPayload(output, input);
+					Header(state.input, ++state.sequence);
+					state.ring.push_back(Take(store_.TryPut(ConstBytes::FromVector(state.input))));
+					state.sequences.push_back(state.sequence);
+				}
+			} else if (role_ == "read") {
+				const auto offset = (tid % (snapshot_length_ / block_bytes_)) * block_bytes_;
+				if (Take(reader_.ReadInto(offset, MutableBytes::FromVector(state.output))) != ReadOutcome::Hit) {
+					throw std::runtime_error("benchmark snapshot contains uncovered range");
+				}
+			}
+			local.warmup_seconds = std::chrono::duration<double>(Clock::now() - warmup_start).count();
+			ready_.fetch_add(1, std::memory_order_release);
+			while (!go_.load(std::memory_order_acquire) && !Stopped()) {
+				std::this_thread::sleep_for(std::chrono::microseconds(50));
+			}
+			if (Stopped()) {
+				return;
+			}
+			uint64_t random_state = sample_seed_ ^ (static_cast<uint64_t>(options_.config.host_id) << 32) ^ tid;
+			if (role_ == "idle") {
+				while (Clock::now() < deadline_ && !Stopped()) {
+					std::this_thread::sleep_until(std::min(deadline_, Clock::now() + std::chrono::milliseconds(1)));
+				}
+			}
+			while (role_ != "idle" && !Stopped() && Clock::now() < deadline_) {
+				const auto before = Clock::now();
+				if (role_ == "spill" && !WaitForBudget(local)) {
+					break;
+				}
+				const bool sample = (NextSample(random_state) >> 58) == 0;
+				if (role_ == "spill") {
+					const auto index = local.operations % slots_per_thread_;
+					if (readback_) {
+						Check(state.ring[index].ReadInto(MutableBytes::FromVector(state.output)));
+						Header(state.input, state.sequences[index]);
+						VerifyPayload(state.output, state.input);
+						local.read_bytes += block_bytes_;
 						local.checked_blocks++;
 					}
-				} catch (const std::exception &error) {
-					local.error = error.what();
-					failed.store(true, std::memory_order_relaxed);
+					state.ring[index].Reset();
+					Header(state.input, ++state.sequence);
+					state.ring[index] = Take(store_.TryPut(ConstBytes::FromVector(state.input)));
+					state.sequences[index] = state.sequence;
+					local.write_bytes += block_bytes_;
+				} else {
+					const auto index = (local.operations * threads_ + tid) % (snapshot_length_ / block_bytes_);
+					if (Take(reader_.ReadInto(index * block_bytes_, MutableBytes::FromVector(state.output))) !=
+					    ReadOutcome::Hit) {
+						throw std::runtime_error("benchmark snapshot contains uncovered range");
+					}
+					local.checksum_sink += state.output.front() + state.output.back();
+					local.read_bytes += block_bytes_;
 				}
-			});
+				const auto after = Clock::now();
+				if (role_ == "spill") {
+					const auto window =
+					    static_cast<idx_t>(std::chrono::duration<double>(after - measurement_start_).count() * 10);
+					local.write_windows[std::min(window, local.write_windows.size() - 1)] += block_bytes_;
+				}
+				if (sample) {
+					const auto ns = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(after - before).count());
+					local.sample_count++;
+					if (local.latency_ns.size() < 65536) {
+						local.latency_ns.push_back(ns);
+					}
+					uint64_t bucket = 0, remaining = ns;
+					while (remaining > 1 && bucket < 63) {
+						remaining >>= 1;
+						bucket++;
+					}
+					local.latency_histogram[bucket]++;
+				}
+				local.operations++;
+			}
+			local.seconds = std::chrono::duration<double>(Clock::now() - measurement_start_).count();
+			state.timed_end = NowStamp();
+		} catch (const std::exception &error) {
+			local.error = error.what();
+			failed_.store(true, std::memory_order_relaxed);
 		}
-	} catch (...) {
-		failed.store(true, std::memory_order_relaxed);
-		for (auto &task : tasks) {
-			task.join();
+	}
+
+	std::string ResultJson() const {
+		idx_t operations = 0, reads = 0, writes = 0, checked = 0, final_checked = 0;
+		uint64_t sink = 0, wait_ns = 0, max_wait_ns = 0, wait_count = 0, sample_count = 0;
+		double measured = 0, warmup = 0;
+		Stamp timed_end;
+		std::vector<uint64_t> samples, histogram(64, 0), windows(states_[0].stats.write_windows.size(), 0);
+		for (const auto &state : states_) {
+			const auto &entry = state.stats;
+			operations += entry.operations;
+			reads += entry.read_bytes;
+			writes += entry.write_bytes;
+			checked += entry.checked_blocks;
+			final_checked += entry.final_checked_blocks;
+			sink += entry.checksum_sink;
+			wait_ns += entry.pacing_wait_ns;
+			max_wait_ns = std::max(max_wait_ns, entry.pacing_max_wait_ns);
+			wait_count += entry.pacing_wait_count;
+			sample_count += entry.sample_count;
+			measured = std::max(measured, entry.seconds);
+			warmup = std::max(warmup, entry.warmup_seconds);
+			if (state.timed_end.monotonic_ns > timed_end.monotonic_ns) {
+				timed_end = state.timed_end;
+			}
+			samples.insert(samples.end(), entry.latency_ns.begin(), entry.latency_ns.end());
+			for (idx_t i = 0; i < histogram.size(); i++) {
+				histogram[i] += entry.latency_histogram[i];
+			}
+			for (idx_t i = 0; i < windows.size(); i++) {
+				windows[i] += entry.write_windows[i];
+			}
 		}
-		throw;
-	}
-	while (ready.load(std::memory_order_acquire) != threads && !failed.load(std::memory_order_relaxed)) {
-		std::this_thread::sleep_for(std::chrono::microseconds(50));
-	}
-	measurement_start = Clock::now();
-	go.store(true, std::memory_order_release);
-	for (auto &task : tasks) {
-		task.join();
-	}
-	const auto wall_seconds = std::chrono::duration<double>(Clock::now() - total_start).count();
-	idx_t operations = 0, reads = 0, writes = 0, checked = 0;
-	uint64_t checksum_sink = 0;
-	double measured = 0, warmup = 0;
-	std::vector<uint64_t> samples;
-	bool truncated = false;
-	for (auto &entry : stats) {
-		if (!entry.error.empty()) {
-			throw std::runtime_error(entry.error);
+		std::sort(samples.begin(), samples.end());
+		const auto stride = Take(PaddedSize(block_bytes_, CACHE_LINE_SIZE));
+		std::ostringstream out;
+		out << std::setprecision(12) << "{\"ok\":true," << Info(options_, session_)
+		    << ",\"kind\":\"foundation_microbenchmark\",\"role\":" << Quote(role_) << ",\"threads\":" << threads_
+		    << ",\"block_bytes\":" << block_bytes_ << ",\"working_set_requested_bytes\":" << working_set_
+		    << ",\"retained_blocks\":" << (role_ == "spill" ? slots_per_thread_ * threads_ : 0)
+		    << ",\"retained_capacity_bytes\":" << (role_ == "spill" ? slots_per_thread_ * threads_ * stride : 0)
+		    << ",\"read_working_set_bytes\":" << (role_ == "read" ? snapshot_length_ / block_bytes_ * block_bytes_ : 0)
+		    << ",\"snapshot_length\":" << snapshot_length_ << ",\"readback\":" << (readback_ ? "true" : "false")
+		    << ",\"timed_readback_includes_content_comparison\":" << (role_ == "spill" && readback_ ? "true" : "false")
+		    << ",\"operations\":" << operations << ",\"read_bytes\":" << reads << ",\"write_bytes\":" << writes
+		    << ",\"padded_write_bytes\":" << (role_ == "spill" ? operations * stride : 0)
+		    << ",\"elapsed_seconds\":" << measured
+		    << ",\"wall_seconds\":" << std::chrono::duration<double>(Clock::now() - total_start_).count()
+		    << ",\"warmup_seconds_max\":" << warmup << ",\"read_GBps\":" << (measured ? reads / measured / 1e9 : 0)
+		    << ",\"write_GBps\":" << (measured ? writes / measured / 1e9 : 0)
+		    << ",\"target_write_GBps\":" << write_gbps_ << ",\"write_budget_scope\":\"host_all_threads_payload_bytes\""
+		    << ",\"pacer_enabled\":" << (write_gbps_ > 0 ? "true" : "false")
+		    << ",\"pacer_burst_limit_bytes\":" << (write_gbps_ > 0 ? burst_bytes_ : 0)
+		    << ",\"pacer_initial_tokens_bytes\":" << (write_gbps_ > 0 ? block_bytes_ : 0)
+		    << ",\"pacer_max_inflight_bytes\":" << (role_ == "spill" ? threads_ * block_bytes_ : 0)
+		    << ",\"pacer_wait_poll_limit_ns\":1000000,\"pacer_wait_ns_sum\":" << wait_ns
+		    << ",\"pacer_wait_ns_max\":" << max_wait_ns << ",\"pacer_wait_count\":" << wait_count
+		    << ",\"latency_p50_ns\":" << Percentile(samples, 0.50)
+		    << ",\"latency_p95_ns\":" << Percentile(samples, 0.95)
+		    << ",\"latency_p99_ns\":" << Percentile(samples, 0.99)
+		    << ",\"latency_sampling\":\"splitmix64_bernoulli_1_over_64_per_thread\",\"latency_sample_seed\":"
+		    << sample_seed_ << ",\"latency_stream_seed\":\"sample_seed_xor_host_id_shift32_xor_thread_id\""
+		    << ",\"latency_includes_pacer_wait\":true,\"latency_samples\":" << samples.size()
+		    << ",\"latency_sampled_operations\":" << sample_count
+		    << ",\"latency_samples_truncated\":" << (sample_count > samples.size() ? "true" : "false")
+		    << ",\"latency_percentile_scope\":\"first_65536_selected_samples_per_thread\""
+		    << ",\"latency_histogram_bin_definition\":\"floor_log2_ns_bin0_includes_zero\",\"latency_histogram\":[";
+		for (idx_t i = 0; i < histogram.size(); i++) {
+			out << (i ? "," : "") << histogram[i];
 		}
-		operations += entry.operations;
-		reads += entry.read_bytes;
-		writes += entry.write_bytes;
-		checked += entry.checked_blocks;
-		checksum_sink += entry.checksum_sink;
-		measured = std::max(measured, entry.seconds);
-		warmup = std::max(warmup, entry.warmup_seconds);
-		truncated = truncated || entry.samples_truncated;
-		samples.insert(samples.end(), entry.latency_ns.begin(), entry.latency_ns.end());
+		out << "],\"write_window_seconds\":0.1,\"write_window_bytes\":[";
+		for (idx_t i = 0; i < windows.size(); i++) {
+			out << (i ? "," : "") << windows[i];
+		}
+		out << "],\"write_window_max_bytes\":" << *std::max_element(windows.begin(), windows.end())
+		    << ",\"write_window_accounting\":\"completed_payload_writes_host_local_timed_start_last_bin_includes_"
+		       "overrun\""
+		    << ",\"validated_spill_blocks\":" << checked + final_checked
+		    << ",\"timed_validated_spill_blocks\":" << checked << ",\"final_validated_spill_blocks\":" << final_checked
+		    << ",\"read_checksum_sink\":" << sink << ",\"stage_times\":{\"timed_end\":" << StampJson(timed_end);
+		for (const auto &entry : stage_times_) {
+			out << "," << Quote(entry.first) << ":" << StampJson(entry.second);
+		}
+		out << "},\"validation\":\"spill_content_checks_and_snapshot_pre_post_checksum\""
+		    << ",\"traffic_accounting\":\"software_payload_bytes_not_bus_transactions\"}";
+		return out.str();
 	}
-	std::sort(samples.begin(), samples.end());
-	const auto stride = Take(PaddedSize(block_bytes, CACHE_LINE_SIZE));
-	std::ostringstream out;
-	out << std::setprecision(12) << "{\"ok\":true," << Info(options, session)
-	    << ",\"kind\":\"foundation_microbenchmark\",\"role\":" << Quote(role) << ",\"threads\":" << threads
-	    << ",\"block_bytes\":" << block_bytes << ",\"working_set_requested_bytes\":" << working_set
-	    << ",\"retained_blocks\":" << (role == "spill" ? slots_per_thread * threads : 0)
-	    << ",\"retained_capacity_bytes\":" << (role == "spill" ? slots_per_thread * threads * stride : 0)
-	    << ",\"read_working_set_bytes\":" << (role == "read" ? snapshot_length / block_bytes * block_bytes : 0)
-	    << ",\"snapshot_length\":" << snapshot_length << ",\"readback\":" << (readback ? "true" : "false")
-	    << ",\"timed_readback_includes_content_comparison\":" << (readback ? "true" : "false")
-	    << ",\"operations\":" << operations << ",\"read_bytes\":" << reads << ",\"write_bytes\":" << writes
-	    << ",\"padded_write_bytes\":" << (role == "spill" ? operations * stride : 0)
-	    << ",\"elapsed_seconds\":" << measured << ",\"wall_seconds\":" << wall_seconds
-	    << ",\"warmup_seconds_max\":" << warmup << ",\"read_GBps\":" << (measured ? reads / measured / 1e9 : 0)
-	    << ",\"write_GBps\":" << (measured ? writes / measured / 1e9 : 0)
-	    << ",\"latency_p50_ns\":" << Percentile(samples, 0.50) << ",\"latency_p95_ns\":" << Percentile(samples, 0.95)
-	    << ",\"latency_p99_ns\":" << Percentile(samples, 0.99)
-	    << ",\"latency_sample_period\":64,\"latency_samples\":" << samples.size()
-	    << ",\"latency_samples_truncated\":" << (truncated ? "true" : "false")
-	    << ",\"validated_spill_blocks\":" << checked << ",\"read_checksum_sink\":" << checksum_sink
-	    << ",\"validation\":\"spill_content_checks_and_snapshot_pre_post_checksum\""
-	    << ",\"traffic_accounting\":\"software_payload_bytes_not_bus_transactions\"}";
-	return out.str();
+
+	Session &session_;
+	PrivateBlockStore &store_;
+	const Options &options_;
+	idx_t snapshot_length_;
+	std::string role_;
+	double seconds_;
+	idx_t block_bytes_, threads_, working_set_, slots_per_thread_ = 0, burst_bytes_ = 0;
+	bool readback_;
+	double write_gbps_;
+	uint64_t sample_seed_;
+	SnapshotReader reader_;
+	std::vector<ThreadState> states_;
+	std::vector<std::thread> tasks_;
+	std::atomic<bool> cancelled_ {false}, failed_ {false}, go_ {false};
+	std::atomic<idx_t> ready_ {0};
+	Clock::time_point total_start_, measurement_start_, deadline_, pacer_updated_;
+	std::mutex pacer_mutex_;
+	double pacer_tokens_ = 0;
+	Stage stage_ = Stage::Created;
+	std::map<std::string, Stamp> stage_times_;
+};
+
+std::string Benchmark(Session &session, PrivateBlockStore &store, const Options &options, idx_t snapshot_length,
+                      const std::string &role, double seconds, idx_t block_bytes, idx_t threads, idx_t working_set,
+                      bool readback, double write_gbps, uint64_t sample_seed) {
+	BenchmarkRun run(session, store, options, snapshot_length, role, seconds, block_bytes, threads, working_set,
+	                 readback, write_gbps, sample_seed);
+	run.Warmup();
+	run.Go();
+	run.Finish();
+	return run.Verify();
 }
 
 RegionKind Region(const std::string &name) {
@@ -496,6 +828,11 @@ bool Worker(Session &session, PrivateBlockStore &store, const Options &options) 
 	std::cout << "{\"ok\":true,\"ready\":true," << Info(options, session) << "}" << std::endl;
 	uint64_t expected_checksum = 0;
 	idx_t snapshot_length = 0;
+	std::unique_ptr<BenchmarkRun> benchmark;
+#ifdef CXL_DM_SQL_WORKER
+	std::unique_ptr<SqlBenchmark> sql_benchmark;
+	uint32_t sql_stage = 0;
+#endif
 	std::string line;
 	while (std::getline(std::cin, line)) {
 		try {
@@ -509,12 +846,53 @@ bool Worker(Session &session, PrivateBlockStore &store, const Options &options) 
 			    layout != options.config.layout_id) {
 				throw std::invalid_argument("run/layout identity mismatch");
 			}
+			input >> std::ws;
 			std::string response = "{\"ok\":true}";
 			if (command == "QUIT") {
 				std::cout << response << std::endl;
 				return true;
 			} else if (command == "CLEAN") {
 				Check(RunBootstrap::CleanPreviousUse(session));
+			} else if (command == "VERIFY" && input.peek() == std::char_traits<char>::eof()) {
+#ifdef CXL_DM_SQL_WORKER
+				if (sql_benchmark) {
+					if (sql_stage != 3) {
+						throw std::invalid_argument("FINISH required before VERIFY");
+					}
+					response = sql_benchmark->Verify();
+					sql_benchmark.reset();
+					sql_stage = 0;
+				} else
+#endif
+				{
+					if (!benchmark) {
+						throw std::invalid_argument("WARMUP required before VERIFY");
+					}
+					response = benchmark->Verify();
+					benchmark.reset();
+				}
+			} else if (command == "GO" || command == "FINISH") {
+#ifdef CXL_DM_SQL_WORKER
+				if (sql_benchmark) {
+					if (command == "GO" && sql_stage == 1) {
+						sql_benchmark->Go();
+						sql_stage = 2;
+					} else if (command == "FINISH" && sql_stage == 2) {
+						sql_benchmark->Finish();
+						sql_stage = 3;
+					} else {
+						throw std::invalid_argument("SQL benchmark command out of order");
+					}
+					response = StampJson(NowStamp());
+					response.insert(1, "\"ok\":true,");
+				} else
+#endif
+				{
+					if (!benchmark) {
+						throw std::invalid_argument("WARMUP required before GO/FINISH");
+					}
+					response = command == "GO" ? benchmark->Go() : benchmark->Finish();
+				}
 			} else if (command == "FILL" || command == "VERIFY") {
 				std::string name;
 				uint64_t seed;
@@ -544,7 +922,7 @@ bool Worker(Session &session, PrivateBlockStore &store, const Options &options) 
 				        expected_checksum) {
 					throw std::runtime_error("final snapshot checksum mismatch");
 				}
-			} else if (command == "BENCH") {
+			} else if (command == "BENCH" || command == "WARMUP") {
 				std::string role;
 				double duration;
 				idx_t block, threads, working;
@@ -552,8 +930,48 @@ bool Worker(Session &session, PrivateBlockStore &store, const Options &options) 
 				if (!(input >> role >> duration >> block >> threads >> working >> readback) || readback > 1) {
 					throw std::invalid_argument("invalid BENCH parameters");
 				}
-				response = Benchmark(session, store, options, snapshot_length, role, duration, block, threads, working,
-				                     readback != 0);
+				double write_gbps = options.write_gbps;
+				uint64_t sample_seed = options.sample_seed;
+				input >> std::ws;
+				if (!input.eof() && !(input >> write_gbps >> sample_seed)) {
+					throw std::invalid_argument("write_GBps and sample_seed must be provided together");
+				}
+				if (benchmark) {
+					throw std::invalid_argument("previous benchmark must finish and verify first");
+				}
+#ifdef CXL_DM_SQL_WORKER
+				if (sql_benchmark) {
+					throw std::invalid_argument("previous SQL benchmark must finish and verify first");
+				}
+				if (role == "sql") {
+					if (command != "WARMUP" || write_gbps != 0 || !std::isfinite(duration) || duration <= 0 ||
+					    duration > 3600 || threads == 0 || threads > 256) {
+						throw std::invalid_argument(
+						    "SQL requires staged WARMUP, valid duration/threads, and no write budget");
+					}
+					SqlBenchmarkOptions sql_options;
+					sql_options.database_path = options.database;
+					sql_options.sql_file = options.sql_file;
+					sql_options.memory_limit = options.memory_limit;
+					sql_options.native_read = options.native_read;
+					sql_options.snapshot_length = snapshot_length;
+					sql_options.snapshot_checksum = expected_checksum;
+					sql_options.threads = threads;
+					sql_options.duration_seconds = duration;
+					sql_benchmark.reset(new SqlBenchmark(session, sql_options));
+					sql_stage = 1;
+					response = StampJson(NowStamp());
+					response.insert(1, "\"ok\":true,");
+				} else
+#endif
+				    if (command == "WARMUP") {
+					benchmark.reset(new BenchmarkRun(session, store, options, snapshot_length, role, duration, block,
+					                                 threads, working, readback != 0, write_gbps, sample_seed));
+					response = benchmark->Warmup();
+				} else {
+					response = Benchmark(session, store, options, snapshot_length, role, duration, block, threads,
+					                     working, readback != 0, write_gbps, sample_seed);
+				}
 			} else {
 				throw std::invalid_argument("unknown command");
 			}
@@ -570,14 +988,14 @@ bool Worker(Session &session, PrivateBlockStore &store, const Options &options) 
 
 void Single(Session &session, PrivateBlockStore &store, const Options &options) {
 	Check(RunBootstrap::CleanPreviousUse(session));
-	Check(RunBootstrap::FillPattern(session, RegionKind::Shared, 11));
-	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, 11));
-	Check(RunBootstrap::FillPattern(session, RegionKind::Private, 29));
-	Check(RunBootstrap::VerifyPattern(session, RegionKind::Private, 29));
-	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, 11));
-	Check(RunBootstrap::FillPattern(session, RegionKind::Shared, 47));
-	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, 47));
-	Check(RunBootstrap::VerifyPattern(session, RegionKind::Private, 29));
+	Check(RunBootstrap::FillPattern(session, RegionKind::Shared, options.content_seed ^ 11));
+	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, options.content_seed ^ 11));
+	Check(RunBootstrap::FillPattern(session, RegionKind::Private, options.content_seed ^ 29));
+	Check(RunBootstrap::VerifyPattern(session, RegionKind::Private, options.content_seed ^ 29));
+	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, options.content_seed ^ 11));
+	Check(RunBootstrap::FillPattern(session, RegionKind::Shared, options.content_seed ^ 47));
+	Check(RunBootstrap::VerifyPattern(session, RegionKind::Shared, options.content_seed ^ 47));
+	Check(RunBootstrap::VerifyPattern(session, RegionKind::Private, options.content_seed ^ 29));
 	const auto snapshot = Seal(session, options.config.shared_range.length);
 	Prepare(session, options, snapshot.first, snapshot.second);
 	Check(RunBootstrap::AcceptStart(session, Notice(options)));
@@ -595,8 +1013,9 @@ void Single(Session &session, PrivateBlockStore &store, const Options &options) 
 		    << "{\"ok\":true,\"kind\":\"single_host_verification\",\"qualification\":\"local_enabled_regions_only\","
 		    << Info(options, session) << "}" << std::endl;
 	} else {
-		const auto result = Benchmark(session, store, options, snapshot.second, options.role, options.duration,
-		                              options.block_bytes, options.threads, options.working_set, options.readback);
+		const auto result =
+		    Benchmark(session, store, options, snapshot.second, options.role, options.duration, options.block_bytes,
+		              options.threads, options.working_set, options.readback, options.write_gbps, options.sample_seed);
 		if (Take(RunBootstrap::ChecksumRegion(session, RegionKind::Shared, 0, snapshot.second, true)) !=
 		    snapshot.first) {
 			throw std::runtime_error("post-benchmark snapshot mismatch");
@@ -618,7 +1037,8 @@ int32_t main(int32_t argc, char **argv) {
 			    << "cxl_dm_tool verify|bench|worker [--backend memory|file|dax] [--copy nt|wb]\n"
 			       "  --device PATH --offset BYTES --length BYTES --allow-write (file/DAX)\n"
 			       "  --shared-bytes N --private-offset N --private-bytes N --block-bytes N\n"
-			       "  --duration SECONDS --threads N --role read|spill|idle --working-set-bytes N --readback 0|1\n";
+			       "  --duration SECONDS --threads N --role read|spill|idle --working-set-bytes N --readback 0|1\n"
+			       "  --write-GBps N (host budget; 0=unlimited) --content-seed N --sample-seed N\n";
 			return 0;
 		}
 		const auto options = Parse(arguments);

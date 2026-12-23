@@ -47,6 +47,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/storage/checkpoint_manager.hpp"
+#include "duckdb/storage/database_read_source.hpp"
 #include "duckdb/storage/in_memory_block_manager.hpp"
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_extension.hpp"
@@ -997,6 +998,10 @@ void SingleFileStorageManager::LoadDatabase(Context &context) {
 
 	auto &fs = FileSystem::Get(db);
 	auto &config = DBConfig::Get(db);
+	if (!read_only && config.database_read_source && config.database_read_source->Matches(path)) {
+		throw InvalidInputException("Database read source requires an existing database opened read-only: \"%s\"",
+		                            path);
+	}
 
 	StorageManagerOptions options;
 	options.read_only = read_only;
