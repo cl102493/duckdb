@@ -1,0 +1,48 @@
+{
+  "layout_id": 1,
+  "publisher": 0,
+  "window_length": 1073741824,
+  "shared_bytes": 268435456,
+  "copy": "nt",
+  "block_bytes": 262144,
+  "working_set_bytes": 67108864,
+  "duration_seconds": 10,
+  "readback": true,
+  "nodes": [
+    {
+      "host_id": 0,
+      "ssh": "lchen@dbcxla",
+      "binary": "/home/lchen/duckdb/cxl_dm/build/cxl_dm_tool",
+      "backend": "dax",
+      "device": "/dev/dax0.0",
+      "offset": 111669149696,
+      "private_offset": 268435456,
+      "private_bytes": 268435456,
+      "role": "read",
+      "threads": 1
+    },
+    {
+      "host_id": 1,
+      "binary": "/home/lchen/duckdb/cxl_dm/build/cxl_dm_tool",
+      "backend": "dax",
+      "device": "/dev/dax0.0",
+      "offset": 111669149696,
+      "private_offset": 536870912,
+      "private_bytes": 268435456,
+      "role": "spill",
+      "threads": 1
+    },
+    {
+      "host_id": 2,
+      "ssh": "lchen@dbcxlc",
+      "binary": "/home/lchen/duckdb/cxl_dm/build/cxl_dm_tool",
+      "backend": "dax",
+      "device": "/dev/dax0.0",
+      "offset": 111669149696,
+      "private_offset": 805306368,
+      "private_bytes": 268435456,
+      "role": "idle",
+      "threads": 1
+    }
+  ]
+}
